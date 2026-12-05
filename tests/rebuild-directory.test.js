@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import {
   SAFE_DOC_BYTE_LIMIT,
+  MAX_FACULTIES_PER_DOC,
   SafetyError,
   RebuildInProgressError,
   RebuildLockLostError,
@@ -24,6 +25,7 @@ import {
   repairCampusDirectory,
   validateCliSafety,
   validateSafeDocByteLimit,
+  validateMaxFacultiesPerDoc,
 } from "../scripts/rebuild-faculty-directory.mjs";
 
 function clone(val) {
@@ -866,5 +868,134 @@ test("Fix 4 - validateSafeDocByteLimit rejects invalid or unsafe document size l
       () => buildDirectoryPayload("vit-ap", {}, "g1", 1000, { safeDocByteLimit: bad }),
       /Invalid safeDocByteLimit/
     );
+  }
+});
+
+test("count threshold - <= MAX_FACULTIES_PER_DOC and <= 700 KB remains unchunked", () => {
+  const exactLimitMap = {};
+  for (let i = 0; i < MAX_FACULTIES_PER_DOC; i += 1) {
+    const id = `fac_${String(i).padStart(4, "0")}`;
+    exactLimitMap[id] = {
+      id,
+      name: `Prof. Test ${i}`,
+      department: "CSE",
+      avgRating: 4.1,
+      reviewCount: 2,
+    };
+  }
+
+  const payload = buildDirectoryPayload("vit-ap", exactLimitMap, "gen-exact", 1000);
+  assert.equal(payload.chunked, false);
+  assert.equal(payload.chunks.length, 0);
+  assert.equal(payload.manifest.chunked, false);
+  assert.equal(payload.manifest.chunkCount, 0);
+  assert.equal(payload.manifest.totalFaculties, MAX_FACULTIES_PER_DOC);
+  assert.ok(payload.totalByteSize <= SAFE_DOC_BYTE_LIMIT);
+  assert.equal(Object.keys(payload.manifest.faculties).length, MAX_FACULTIES_PER_DOC);
+});
+
+test("count threshold - 1,713 realistic Chennai-sized records (< 700 KB) chunk cleanly with <= 800 per chunk and zero loss", () => {
+  const chennaiMap = {};
+  for (let i = 0; i < 1713; i += 1) {
+    const id = `vitc_fac_${String(i).padStart(4, "0")}`;
+    chennaiMap[id] = {
+      id,
+      name: `Dr. Chennai Faculty ${i}`,
+      designation: "Associate Professor",
+      department: "School of Computer Science",
+      photo: `https://example.com/photos/${id}.jpg`,
+      avgRating: 4.2,
+      avgAttendance: 4.4,
+      avgCorrection: 4.0,
+      avgTeaching: 4.3,
+      avgApproachability: 4.1,
+      reviewCount: i % 15,
+    };
+  }
+
+  const payload = buildDirectoryPayload("vit-c", chennaiMap, "gen-chennai", 2000);
+  assert.ok(
+    payload.totalByteSize <= SAFE_DOC_BYTE_LIMIT,
+    `Expected ~444 KB (< ${SAFE_DOC_BYTE_LIMIT}), got ${payload.totalByteSize}`
+  );
+  assert.equal(payload.chunked, true);
+  assert.equal(payload.manifest.chunked, true);
+  assert.equal(payload.manifest.totalFaculties, 1713);
+  assert.equal(payload.manifest.faculties, undefined);
+  assert.ok(payload.chunks.length >= 3);
+  assert.equal(payload.manifest.chunkCount, payload.chunks.length);
+
+  const seenIds = new Set();
+  let totalCount = 0;
+  for (const chunk of payload.chunks) {
+    const ids = Object.keys(chunk.faculties);
+    assert.ok(ids.length > 0);
+    assert.ok(
+      ids.length <= MAX_FACULTIES_PER_DOC,
+      `Chunk has ${ids.length} faculties (> ${MAX_FACULTIES_PER_DOC})`
+    );
+    assert.ok(chunk.byteSize <= SAFE_DOC_BYTE_LIMIT);
+    for (const id of ids) {
+      assert.equal(seenIds.has(id), false, `Duplicate faculty id ${id}`);
+      seenIds.add(id);
+      assert.deepEqual(chunk.faculties[id], chennaiMap[id]);
+      totalCount += 1;
+    }
+  }
+  assert.equal(totalCount, 1713);
+  assert.equal(seenIds.size, 1713);
+});
+
+test("byte threshold - <= MAX_FACULTIES_PER_DOC still chunks when serialized payload exceeds 700 KB", () => {
+  const heavySmallCountMap = {};
+  const pad = "x".repeat(2000);
+  for (let i = 0; i < 420; i += 1) {
+    const id = `heavy_${String(i).padStart(3, "0")}`;
+    heavySmallCountMap[id] = {
+      id,
+      name: `${id}_${pad}`,
+      department: "ECE",
+      avgRating: 4.0,
+      reviewCount: 1,
+    };
+  }
+  assert.ok(Object.keys(heavySmallCountMap).length <= MAX_FACULTIES_PER_DOC);
+
+  const payload = buildDirectoryPayload("vit-v", heavySmallCountMap, "gen-bytes", 3000);
+  assert.ok(payload.totalByteSize > SAFE_DOC_BYTE_LIMIT);
+  assert.equal(payload.chunked, true);
+  assert.ok(payload.chunks.length >= 2);
+
+  const seenIds = new Set();
+  for (const chunk of payload.chunks) {
+    assert.ok(chunk.byteSize <= SAFE_DOC_BYTE_LIMIT);
+    for (const id of Object.keys(chunk.faculties)) {
+      assert.equal(seenIds.has(id), false);
+      seenIds.add(id);
+    }
+  }
+  assert.equal(seenIds.size, 420);
+});
+
+test("count threshold - sorted_ranges fallback and validateMaxFacultiesPerDoc enforce per-chunk count", () => {
+  for (const bad of [0, -1, MAX_FACULTIES_PER_DOC + 1, 10.5, "800", null]) {
+    assert.throws(() => validateMaxFacultiesPerDoc(bad), /Invalid maxFacultiesPerDoc/);
+  }
+
+  // 40 records with maxFacultiesPerDoc=2 forces sorted_ranges fallback (since > MAX_CHUNKS * 2)
+  const map = {};
+  for (let i = 0; i < 40; i += 1) {
+    const id = `r_${String(i).padStart(2, "0")}`;
+    map[id] = { id, name: `Fac ${i}` };
+  }
+
+  const payload = buildDirectoryPayload("vit-c", map, "gen-range", 4000, {
+    maxFacultiesPerDoc: 2,
+  });
+  assert.equal(payload.chunked, true);
+  assert.equal(payload.manifest.chunkStrategy, "sorted_ranges");
+  assert.equal(payload.chunks.length, 20);
+  for (const chunk of payload.chunks) {
+    assert.ok(Object.keys(chunk.faculties).length <= 2);
   }
 });

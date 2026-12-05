@@ -30,6 +30,7 @@ import {
 
 export const SAFE_DOC_BYTE_LIMIT = 700 * 1024; // 716,800 bytes
 export const TARGET_CHUNK_BYTES = 450_000;
+export const MAX_FACULTIES_PER_DOC = 800;
 export const MAX_CHUNKS = 16;
 export const DEFAULT_LEASE_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_BATCH_SIZE = 25;
@@ -107,7 +108,21 @@ export function validateSafeDocByteLimit(limit) {
   return limit;
 }
 
-function buildSortedRangeChunks(facultiesMap, nowMs, safeDocByteLimit = SAFE_DOC_BYTE_LIMIT) {
+export function validateMaxFacultiesPerDoc(limit) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_FACULTIES_PER_DOC) {
+    throw new Error(
+      `Invalid maxFacultiesPerDoc '${limit}': must be an integer between 1 and ${MAX_FACULTIES_PER_DOC}.`
+    );
+  }
+  return limit;
+}
+
+function buildSortedRangeChunks(
+  facultiesMap,
+  nowMs,
+  safeDocByteLimit = SAFE_DOC_BYTE_LIMIT,
+  maxFacultiesPerDoc = MAX_FACULTIES_PER_DOC
+) {
   const maxBinBytes = Math.min(600_000, Math.max(200, Math.floor(safeDocByteLimit * 0.85)));
   const sortedIds = Object.keys(facultiesMap).sort();
   const chunks = [];
@@ -123,8 +138,12 @@ function buildSortedRangeChunks(facultiesMap, nowMs, safeDocByteLimit = SAFE_DOC
       byteSize: 0,
       rebuiltAtMs: nowMs,
     });
+    const currentCount = Object.keys(currentBucket).length;
 
-    if (Object.keys(currentBucket).length > 0 && candidateSize > maxBinBytes) {
+    if (
+      currentCount > 0 &&
+      (candidateSize > maxBinBytes || currentCount >= maxFacultiesPerDoc)
+    ) {
       chunks.push({
         faculties: currentBucket,
         byteSize: utf8ByteLength({ faculties: currentBucket, byteSize: 0, rebuiltAtMs: nowMs }),
@@ -163,12 +182,20 @@ export function buildDirectoryPayload(
   facultiesMap,
   generation,
   nowMs = Date.now(),
-  { safeDocByteLimit = SAFE_DOC_BYTE_LIMIT } = {}
+  {
+    safeDocByteLimit = SAFE_DOC_BYTE_LIMIT,
+    maxFacultiesPerDoc = MAX_FACULTIES_PER_DOC,
+  } = {}
 ) {
   validateSafeDocByteLimit(safeDocByteLimit);
+  validateMaxFacultiesPerDoc(maxFacultiesPerDoc);
   const effectiveTargetChunkBytes = Math.min(
     TARGET_CHUNK_BYTES,
     Math.max(200, Math.floor(safeDocByteLimit * 0.65))
+  );
+  const effectiveTargetChunkFaculties = Math.max(
+    1,
+    Math.floor(maxFacultiesPerDoc * 0.75)
   );
 
   const facultyCount = Object.keys(facultiesMap).length;
@@ -188,7 +215,7 @@ export function buildDirectoryPayload(
   const totalByteSize = utf8ByteLength(singleEnvelope);
   singleEnvelope.byteSize = totalByteSize;
 
-  if (totalByteSize <= safeDocByteLimit) {
+  if (totalByteSize <= safeDocByteLimit && facultyCount <= maxFacultiesPerDoc) {
     return {
       chunked: false,
       totalByteSize,
@@ -197,9 +224,13 @@ export function buildDirectoryPayload(
     };
   }
 
-  // Deterministic SHA-256 modulo partitioning with per-chunk size guarantee
+  // Deterministic SHA-256 modulo partitioning with per-chunk byte and entry-count guarantees
   const entries = Object.entries(facultiesMap);
-  const startChunks = Math.max(2, Math.ceil(totalByteSize / effectiveTargetChunkBytes));
+  const startChunks = Math.max(
+    2,
+    Math.ceil(totalByteSize / effectiveTargetChunkBytes),
+    Math.ceil(facultyCount / effectiveTargetChunkFaculties)
+  );
 
   for (let n = startChunks; n <= MAX_CHUNKS; n += 1) {
     const buckets = Array.from({ length: n }, () => ({}));
@@ -214,7 +245,8 @@ export function buildDirectoryPayload(
     });
 
     const largestChunkBytes = Math.max(...chunkDocs.map((c) => c.byteSize));
-    if (largestChunkBytes <= safeDocByteLimit) {
+    const largestChunkCount = Math.max(...buckets.map((b) => Object.keys(b).length));
+    if (largestChunkBytes <= safeDocByteLimit && largestChunkCount <= maxFacultiesPerDoc) {
       const manifest = {
         schemaVersion: 1,
         campusSlug,
@@ -237,7 +269,12 @@ export function buildDirectoryPayload(
   }
 
   // Skew fallback: deterministic sorted-ID range bins
-  const ranged = buildSortedRangeChunks(facultiesMap, nowMs, safeDocByteLimit);
+  const ranged = buildSortedRangeChunks(
+    facultiesMap,
+    nowMs,
+    safeDocByteLimit,
+    maxFacultiesPerDoc
+  );
   const largestChunkBytes = Math.max(...ranged.chunks.map((c) => c.byteSize));
   const manifest = {
     schemaVersion: 1,
@@ -330,7 +367,8 @@ export function measureFacultyRecords(campusSlug, records) {
   };
 
   const totalByteSize = utf8ByteLength(envelope);
-  const fitsSingleDoc = totalByteSize <= SAFE_DOC_BYTE_LIMIT;
+  const fitsSingleDoc =
+    totalByteSize <= SAFE_DOC_BYTE_LIMIT && facultyCount <= MAX_FACULTIES_PER_DOC;
   const chunking = fitsSingleDoc
     ? null
     : simulateChunking(facultiesMap, totalByteSize);
@@ -342,6 +380,7 @@ export function measureFacultyRecords(campusSlug, records) {
     totalKB: +(totalByteSize / 1024).toFixed(2),
     fitsSingleDoc,
     safeLimitBytes: SAFE_DOC_BYTE_LIMIT,
+    maxFacultiesPerDoc: MAX_FACULTIES_PER_DOC,
     chunking,
   };
 }
@@ -899,6 +938,7 @@ export async function rebuildCampusDirectory(
     batchSize = DEFAULT_BATCH_SIZE,
     maxRetries = DEFAULT_MAX_RETRIES,
     safeDocByteLimit = SAFE_DOC_BYTE_LIMIT,
+    maxFacultiesPerDoc = MAX_FACULTIES_PER_DOC,
     now = () => Date.now(),
     rebuildId = crypto.randomUUID(),
   } = {}
@@ -907,6 +947,7 @@ export async function rebuildCampusDirectory(
     throw new Error(`Invalid campus slug: '${campusSlug}'`);
   }
   validateSafeDocByteLimit(safeDocByteLimit);
+  validateMaxFacultiesPerDoc(maxFacultiesPerDoc);
 
   const { facultiesCol } = getDirectoryRefs(db, campusSlug);
 
@@ -918,6 +959,7 @@ export async function rebuildCampusDirectory(
     }
     const staged = buildDirectoryPayload(campusSlug, facultiesMap, rebuildId, now(), {
       safeDocByteLimit,
+      maxFacultiesPerDoc,
     });
     return {
       campusSlug,
@@ -969,6 +1011,7 @@ export async function rebuildCampusDirectory(
     }
     staged = buildDirectoryPayload(campusSlug, facultiesMap, rebuildId, now(), {
       safeDocByteLimit,
+      maxFacultiesPerDoc,
     });
     leaseManager.assertHealthy();
 
@@ -1772,7 +1815,9 @@ if (isMain) {
         console.log(`\nCampus: ${result.campusSlug}`);
         console.log(`  Faculty count:        ${result.facultyCount}`);
         console.log(`  Serialized bytes:     ${result.totalByteSize} B (${result.totalKB} KB)`);
-        console.log(`  Fits <= 700 KB doc:   ${result.fitsSingleDoc ? "YES" : "NO"}`);
+        console.log(
+          `  Fits single doc (<=700KB, <=${MAX_FACULTIES_PER_DOC}): ${result.fitsSingleDoc ? "YES" : "NO"}`
+        );
         if (result.chunking) {
           console.log(`  Chunking strategy:    ${result.chunking.strategy}`);
           console.log(`  Estimated chunks:     ${result.chunking.chunkCount}`);
