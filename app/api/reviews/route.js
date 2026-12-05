@@ -15,9 +15,11 @@ import {
 } from "../../../lib/server/validation.js";
 import { ReviewsTransactionCoordinator } from "../../../lib/server/reviews-transaction.js";
 import { listPublicReviews } from "../../../lib/server/public-reviews.js";
-import { invalidateFacultyDirectory } from "../../../lib/server/faculty-directory.js";
+import { scheduleDirectorySync } from "../../../lib/server/faculty-directory.js";
 import { extractIdempotencyKey, handleApiError, readJsonObject } from "../../../lib/server/http.js";
 import { isValidCampus } from "../../../lib/campus.js";
+
+export const maxDuration = 15;
 
 export async function GET(req) {
   try {
@@ -73,7 +75,9 @@ export async function POST(req) {
       idempotencyKey,
     });
 
-    invalidateFacultyDirectory(campusSlug);
+    if (!result?.noOp) {
+      await scheduleDirectorySync(campusSlug, facultyId);
+    }
 
     const statusCode = result.statusCode || (result.isNew ? 201 : 200);
     return Response.json(result, { status: statusCode });
@@ -121,7 +125,9 @@ export async function DELETE(req) {
       idempotencyKey,
     });
 
-    invalidateFacultyDirectory(campusSlug);
+    if (!result?.noOp) {
+      await scheduleDirectorySync(campusSlug, facultyId);
+    }
 
     return Response.json(result, { status: 200 });
   } catch (err) {

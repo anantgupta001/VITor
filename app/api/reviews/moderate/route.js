@@ -8,8 +8,10 @@ import { authenticateRequest, verifyAppCheck, isAuthorizedModerator } from "../.
 import { ReviewsTransactionCoordinator } from "../../../../lib/server/reviews-transaction.js";
 import { isValidCampus } from "../../../../lib/campus.js";
 import { isSafeDocumentId } from "../../../../lib/server/validation.js";
-import { invalidateFacultyDirectory } from "../../../../lib/server/faculty-directory.js";
+import { scheduleDirectorySync } from "../../../../lib/server/faculty-directory.js";
 import { extractIdempotencyKey, handleApiError, readJsonObject } from "../../../../lib/server/http.js";
+
+export const maxDuration = 15;
 
 const MAX_REASON_LENGTH = 500;
 
@@ -63,7 +65,9 @@ export async function POST(req) {
       idempotencyKey,
     });
 
-    invalidateFacultyDirectory(campusSlug);
+    if (!result?.noOp) {
+      await scheduleDirectorySync(campusSlug, facultyId);
+    }
 
     return Response.json(result, { status: 200 });
   } catch (err) {
