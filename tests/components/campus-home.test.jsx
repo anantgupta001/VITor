@@ -96,6 +96,10 @@ describe("CampusHome Component", () => {
 
       render(<CampusHome />);
       expect(await screen.findByText("Database connection timed out")).toBeInTheDocument();
+      expect(
+        screen.getByText("Unable to load the faculty directory right now. Please refresh or try again shortly.")
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/Check Firestore rules/i)).not.toBeInTheDocument();
       expect(screen.getByText("No faculty members found.")).toBeInTheDocument();
     });
 
