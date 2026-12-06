@@ -9,13 +9,14 @@
 
 import { isValidCampus } from "../../../lib/campus.js";
 import { ValidationError } from "../../../lib/server/validation.js";
-import { getCachedFaculties, FACULTY_DIRECTORY_TTL_MS } from "../../../lib/server/faculty-directory.js";
+import {
+  getCachedFaculties,
+  FACULTY_DIRECTORY_REVALIDATE_SECONDS,
+} from "../../../lib/server/faculty-directory.js";
 import { handleApiError } from "../../../lib/server/http.js";
 
-// Always evaluate per request; caching is handled explicitly (module cache + headers).
+// Always evaluate per request; caching is handled explicitly (unstable_cache + CDN headers).
 export const dynamic = "force-dynamic";
-
-const TTL_SECONDS = Math.round(FACULTY_DIRECTORY_TTL_MS / 1000);
 
 export async function GET(req) {
   try {
@@ -29,9 +30,7 @@ export async function GET(req) {
       { faculties },
       {
         headers: {
-          // Public, identical for every visitor. Browsers always revalidate; shared
-          // caches (CDN) may reuse it for the same TTL as the server cache.
-          "Cache-Control": `public, max-age=0, s-maxage=${TTL_SECONDS}`,
+          "Cache-Control": `public, max-age=0, s-maxage=${FACULTY_DIRECTORY_REVALIDATE_SECONDS}`,
         },
       }
     );
